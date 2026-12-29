@@ -647,9 +647,14 @@ mod tests {
         assert_eq!(v, ["1 z.mp4", "2 a.mp4", "10 b.mp4", "intro.mp4"]);
     }
 
-    fn write(p: &Path, bytes: u8, len: usize) {
+    /// Writes a file at `root`/`rel`, joining each `/`-separated part on its own so the
+    /// result uses the platform's own separator throughout, not a literal "/" baked into
+    /// one path component (which Windows doesn't normalise on its own).
+    fn write(root: &Path, rel: &str, bytes: u8, len: usize) -> std::path::PathBuf {
+        let p = rel.split('/').fold(root.to_path_buf(), |acc, part| acc.join(part));
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, vec![bytes; len]).unwrap();
+        std::fs::write(&p, vec![bytes; len]).unwrap();
+        p
     }
 
     #[test]
@@ -657,40 +662,37 @@ mod tests {
         let base = std::env::temp_dir().join(format!("studyshelf-match-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let old = base.join("old");
-        write(&old.join("Week 1/intro.mp4"), 1, 100);
-        write(&old.join("Week 1/outro.mp4"), 2, 50);
-        let lessons = [
-            (1i64, old.join("Week 1/intro.mp4").to_string_lossy().into_owned(), 100i64),
-            (2i64, old.join("Week 1/outro.mp4").to_string_lossy().into_owned(), 50i64),
-        ];
+        let intro = write(&old, "Week 1/intro.mp4", 1, 100);
+        let outro = write(&old, "Week 1/outro.mp4", 2, 50);
+        let lessons = [(1i64, intro.to_string_lossy().into_owned(), 100i64), (2i64, outro.to_string_lossy().into_owned(), 50i64)];
 
         // The whole folder moved, same layout inside: matched by path.
         let moved = base.join("moved");
-        write(&moved.join("Week 1/intro.mp4"), 1, 100);
-        write(&moved.join("Week 1/outro.mp4"), 2, 50);
+        write(&moved, "Week 1/intro.mp4", 1, 100);
+        let moved_outro = write(&moved, "Week 1/outro.mp4", 2, 50);
         let m = match_folder(old.to_str().unwrap(), &lessons, moved.to_str().unwrap());
-        assert_eq!(m.iter().find(|x| x.lesson_id == 1).unwrap().url, moved.join("Week 1/intro.mp4").to_string_lossy());
+        assert_eq!(m.iter().find(|x| x.lesson_id == 2).unwrap().url, moved_outro.to_string_lossy());
         assert_eq!(m.len(), 2);
 
         // Reorganised: outro.mp4 is now somewhere else, matched by name alone.
         let renamed_dir = base.join("renamed-dir");
-        write(&renamed_dir.join("Week 2/outro.mp4"), 2, 50);
+        let renamed_outro = write(&renamed_dir, "Week 2/outro.mp4", 2, 50);
         let m = match_folder(old.to_str().unwrap(), &lessons, renamed_dir.to_str().unwrap());
         assert_eq!(m.len(), 1);
-        assert_eq!((m[0].lesson_id, m[0].url.as_str()), (2, renamed_dir.join("Week 2/outro.mp4").to_string_lossy().as_ref()));
+        assert_eq!((m[0].lesson_id, m[0].url.as_str()), (2, renamed_outro.to_string_lossy().as_ref()));
 
         // Two files share outro.mp4's name: only the one whose size also matches is trusted.
         let one_right_size = base.join("one-right-size");
-        write(&one_right_size.join("a/outro.mp4"), 9, 999);
-        write(&one_right_size.join("b/outro.mp4"), 2, 50);
+        write(&one_right_size, "a/outro.mp4", 9, 999);
+        let right_size = write(&one_right_size, "b/outro.mp4", 2, 50);
         let m = match_folder(old.to_str().unwrap(), &lessons, one_right_size.to_str().unwrap());
         assert_eq!((m.len(), m[0].lesson_id), (1, 2));
-        assert_eq!(m[0].url, one_right_size.join("b/outro.mp4").to_string_lossy());
+        assert_eq!(m[0].url, right_size.to_string_lossy());
 
         // Two files share both the name and the size: too ambiguous to guess, so no match.
         let ambiguous = base.join("ambiguous");
-        write(&ambiguous.join("a/outro.mp4"), 2, 50);
-        write(&ambiguous.join("b/outro.mp4"), 2, 50);
+        write(&ambiguous, "a/outro.mp4", 2, 50);
+        write(&ambiguous, "b/outro.mp4", 2, 50);
         assert!(match_folder(old.to_str().unwrap(), &lessons, ambiguous.to_str().unwrap()).is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
@@ -701,14 +703,11 @@ mod tests {
         let base = std::env::temp_dir().join(format!("studyshelf-match-dup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let old = base.join("old");
-        write(&old.join("Week 1/outro.mp4"), 2, 50);
-        write(&old.join("Week 2/outro.mp4"), 2, 50);
-        let lessons = [
-            (2i64, old.join("Week 1/outro.mp4").to_string_lossy().into_owned(), 50i64),
-            (3i64, old.join("Week 2/outro.mp4").to_string_lossy().into_owned(), 50i64),
-        ];
+        let a = write(&old, "Week 1/outro.mp4", 2, 50);
+        let b = write(&old, "Week 2/outro.mp4", 2, 50);
+        let lessons = [(2i64, a.to_string_lossy().into_owned(), 50i64), (3i64, b.to_string_lossy().into_owned(), 50i64)];
         let new = base.join("new");
-        write(&new.join("outro.mp4"), 2, 50);
+        write(&new, "outro.mp4", 2, 50);
         let m = match_folder(old.to_str().unwrap(), &lessons, new.to_str().unwrap());
         assert_eq!(m.len(), 1, "only one lesson can claim the single file that's left");
         let _ = std::fs::remove_dir_all(&base);
