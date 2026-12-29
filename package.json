@@ -1,0 +1,39 @@
+{
+  "name": "studyshelf",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "ocr": "node scripts/ocr.mjs",
+    "dev": "npm run ocr && vite",
+    "build": "npm run ocr && tsc --noEmit && vite build",
+    "test": "vitest run",
+    "test:app": "node --test e2e/app.test.mjs",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@fontsource-variable/instrument-sans": "^6.0.0",
+    "@mozilla/readability": "^0.6.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "fflate": "^0.8.4",
+    "hls.js": "^1.7.5",
+    "katex": "^0.16.47",
+    "pdfjs-dist": "^5.7.284",
+    "solid-js": "^1.9.21",
+    "tesseract.js": "^7.0.0"
+  },
+  "devDependencies": {
+    "@solidjs/testing-library": "^0.8.10",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/katex": "^0.16.8",
+    "jsdom": "^26.1.0",
+    "selenium-webdriver": "^4.55.0",
+    "typescript": "~5.9",
+    "vite": "^7.3.8",
+    "vite-plugin-solid": "^2.11.17",
+    "vitest": "^3.2.7"
+  }
+}

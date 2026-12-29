@@ -1,0 +1,39 @@
+name: Build installers
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  use-the-app:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev webkit2gtk-driver xvfb dbus-x11
+      - run: cargo install tauri-driver --version "^2" --locked
+      - run: npm ci
+      - run: npm run tauri build -- --debug --no-bundle
+      - run: xvfb-run -a dbus-run-session -- npm run test:app
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: StudyShelf-Windows, files: src-tauri/target/release/bundle/nsis/*.exe }
+          - { os: macos-latest, name: StudyShelf-Mac, files: src-tauri/target/release/bundle/dmg/*.dmg }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: cargo test
+        working-directory: src-tauri
+      - run: npm run tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
