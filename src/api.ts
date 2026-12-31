@@ -25,7 +25,7 @@ export type DocRow = { id: number; kind: "typed" | "photo" | "file" | "web"; tit
 export type LessonNotes = { lessonId: number; courseId: number; title: string; course: string; count: number };
 /** Pages in `text` are split by a form feed. */
 export type Doc = { id: number | null; kind: DocRow["kind"]; title: string; source: string; text: string; summary: string; photos: string[]; lessonId: number | null; file?: string | null };
-export type Deck = { id: number; title: string; cover: string; source: string | null; questions: number; answered: number; right: number; cards: number; due: number };
+export type Deck = { id: number; title: string; cover: string; source: string | null; questions: number; answered: number; right: number; cards: number; due: number; hasUnits: boolean };
 export type Card = { id: number; deck: string; front: string; back: string; page: number | null; docId: number | null; next: number[]; picture: string | null; pictureAfter: string | null };
 export type Found = { title: string; source: string; url: string; image: string | null; meta: string };
 export type Tip = { title: string; why: string; courseId: number; lessonId: number | null; cover: string };
@@ -34,12 +34,17 @@ export type Job = { id: number; lessonId: number; lesson: string; course: string
 export type Offline = { jobs: Job[]; paused: boolean; storage: { total: number; free: number; courses: number } };
 export type Manifest = { learners: number; courses: number; lessons: number; docs: number; decks: number; coverFiles: number; photoFiles: number };
 export type FolderMatch = { matched: number; total: number };
+export type SkillRow = { id: number; title: string; level: number; mastered: boolean; items: number };
+export type TopicOverview = { title: string; units: { title: string; skills: SkillRow[] }[] };
+export type SkillMoved = { level: number; mastered: boolean; stuck: boolean };
+export type NextExercise = { question: Question; skill: string };
+export type Streak = { current: number; longest: number };
 
 export type Route =
   | { at: "library" } | { at: "add"; source?: string; url?: string } | { at: "search" } | { at: "progress" } | { at: "offline" }
   | { at: "notes"; doc?: number; page?: number } | { at: "snap"; lesson?: number; course?: number }
   | { at: "make"; doc?: number; text?: string; title?: string; want?: "cards" | "quiz" }
-  | { at: "practice"; lesson?: number; title?: string; course?: number; deck?: number; mode?: "quiz" | "cards" | "edit" | "mixed" | "mistakes" | "due"; write?: boolean } | { at: "lesson"; course: number; lesson?: number; time?: number };
+  | { at: "practice"; lesson?: number; title?: string; course?: number; deck?: number; mode?: "quiz" | "cards" | "edit" | "mixed" | "mistakes" | "skills" | "due"; write?: boolean } | { at: "lesson"; course: number; lesson?: number; time?: number };
 
 export const [route, go] = createSignal<Route>({ at: "library" });
 export const [base, setBase] = createSignal("");

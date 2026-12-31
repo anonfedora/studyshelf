@@ -82,6 +82,12 @@ pub fn setup(c: &Connection) -> rusqlite::Result<()> {
     if v < 5 {
         crate::study::upgrade_folder_bytes(c)?;
     }
+    if v < 6 {
+        crate::study::upgrade_skills(c)?;
+    }
+    if v < 7 {
+        crate::study::upgrade_streak(c)?;
+    }
     // A download that was running when the app closed simply carries on.
     c.execute("UPDATE job SET state='queued' WHERE state='running'", [])?;
     Ok(())
@@ -372,13 +378,64 @@ pub fn save_progress(c: &Connection, learner: i64, lesson: i64, position: f64, d
         c.prepare_cached("INSERT INTO watch VALUES(?1,?2,?3) ON CONFLICT(learner_id,day) DO UPDATE SET seconds=seconds+excluded.seconds").map_err(e)?
             .execute(params![learner, day, watched]).map_err(e)?;
     }
+    if finished {
+        bump_streak(c, learner, day)?;
+    }
     Ok(finished)
 }
 
 pub fn set_done(c: &Connection, learner: i64, lesson: i64, done: bool) -> Res<()> {
     c.execute("INSERT INTO progress VALUES(?1,?2,0,?3,?4) ON CONFLICT(learner_id,lesson_id) DO UPDATE SET done=excluded.done, updated_at=excluded.updated_at",
         params![learner, lesson, done, now()]).map_err(e)?;
+    if done {
+        bump_streak(c, learner, &today())?;
+    }
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Streak {
+    pub current: i64,
+    pub longest: i64,
+}
+
+/// Whether `day` is the calendar day right after `prev` ("" never is, so a learner's first
+/// completion, or one after a gap, always starts a fresh streak of 1).
+fn is_day_after(prev: &str, day: &str) -> bool {
+    let Ok(prev) = chrono::NaiveDate::parse_from_str(prev, "%Y-%m-%d") else { return false };
+    let Ok(day) = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d") else { return false };
+    day == prev + chrono::Duration::days(1)
+}
+
+/// Counts a day towards a learner's streak. Finishing several lessons on the same day
+/// only counts once; a day missed breaks the streak back down to 1 on the next one.
+fn bump_streak(c: &Connection, learner: i64, day: &str) -> Res<Streak> {
+    let row: Option<(i64, i64, String)> = c
+        .query_row("SELECT current, longest, last_day FROM streak WHERE learner_id=?1", [learner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional().map_err(e)?;
+    let (prev_current, prev_longest, last_day) = row.unwrap_or_default();
+    if last_day == day {
+        return Ok(Streak { current: prev_current, longest: prev_longest });
+    }
+    let current = if is_day_after(&last_day, day) { prev_current + 1 } else { 1 };
+    let longest = prev_longest.max(current);
+    c.execute(
+        "INSERT INTO streak VALUES(?1,?2,?3,?4) ON CONFLICT(learner_id) DO UPDATE SET
+         current=excluded.current, longest=excluded.longest, last_day=excluded.last_day",
+        params![learner, current, longest, day],
+    ).map_err(e)?;
+    Ok(Streak { current, longest })
+}
+
+/// The streak to show the learner: 0 if a day was missed since the last completion,
+/// without waiting for a new completion to notice.
+pub fn streak(c: &Connection, learner: i64, today: &str) -> Res<Streak> {
+    let row: Option<(i64, i64, String)> = c
+        .query_row("SELECT current, longest, last_day FROM streak WHERE learner_id=?1", [learner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional().map_err(e)?;
+    let Some((current, longest, last_day)) = row else { return Ok(Streak { current: 0, longest: 0 }) };
+    let current = if last_day == today || is_day_after(&last_day, today) { current } else { 0 };
+    Ok(Streak { current, longest })
 }
 
 /// A saved video may go once everyone who started the lesson has finished it.
@@ -563,6 +620,48 @@ mod tests {
         assert_eq!(s, 102.0);
         // NaN from a player that isn't ready is harmless.
         save_progress(&c, 1, l[1].id, f64::NAN, f64::NAN, f64::NAN, "2026-12-27").unwrap();
+    }
+
+    #[test]
+    fn a_streak_grows_on_consecutive_days_and_breaks_on_a_gap() {
+        let (c, id) = seeded();
+        let l = lessons(&c, 1, id).unwrap();
+        assert_eq!(streak(&c, 1, "2026-12-01").unwrap().current, 0, "nothing finished yet");
+        save_progress(&c, 1, l[0].id, 97.0, 100.0, 97.0, "2026-12-01").unwrap();
+        assert_eq!(streak(&c, 1, "2026-12-01").unwrap().current, 1);
+        // Finishing a second lesson the same day doesn't double-count.
+        save_progress(&c, 1, l[1].id, 97.0, 100.0, 97.0, "2026-12-01").unwrap();
+        assert_eq!(streak(&c, 1, "2026-12-01").unwrap().current, 1);
+        // set_done always uses the real "today", which isn't adjacent to 2026-12-01 here, so this is a gap.
+        set_done(&c, 1, l[2].id, true).unwrap();
+        assert_eq!(streak(&c, 1, &today()).unwrap().current, 1);
+    }
+
+    #[test]
+    fn a_streak_resets_after_a_missed_day_and_tracks_its_longest() {
+        let (c, id) = seeded();
+        let l = lessons(&c, 1, id).unwrap()[0].id;
+        save_progress(&c, 1, l, 97.0, 100.0, 97.0, "2026-12-01").unwrap();
+        save_progress(&c, 1, l, 5.0, 100.0, 5.0, "2026-12-02").unwrap();
+        let s = save_progress(&c, 1, l, 97.0, 100.0, 97.0, "2026-12-02").unwrap();
+        assert!(s);
+        assert_eq!(streak(&c, 1, "2026-12-02").unwrap().current, 2);
+        // A missed day (12-04) breaks the streak back down to 1, not 0.
+        save_progress(&c, 1, l, 97.0, 100.0, 97.0, "2026-12-04").unwrap();
+        let after = streak(&c, 1, "2026-12-04").unwrap();
+        assert_eq!(after.current, 1);
+        assert_eq!(after.longest, 2, "the earlier 2-day run is remembered");
+    }
+
+    #[test]
+    fn a_streak_shows_as_broken_without_a_new_completion() {
+        let (c, id) = seeded();
+        let l = lessons(&c, 1, id).unwrap()[0].id;
+        save_progress(&c, 1, l, 97.0, 100.0, 97.0, "2000-01-01").unwrap();
+        // Reading the streak long after, with nothing new finished, shows 0 - not a stale value.
+        let s = streak(&c, 1, "2026-01-01").unwrap();
+        assert_eq!(s.current, 0);
+        assert_eq!(s.longest, 1);
     }
 
     #[test]

@@ -45,7 +45,7 @@ export function Snap(p: { lesson?: number; course?: number }) {
   const then = async (f: (id: number) => void) => { const id = await save(); if (id !== undefined) f(id); };
   return (
     <main class="screen" onDrop={(e) => void add([...(e.dataTransfer?.files ?? [])])}>
-      <header class="row wrap"><h1 class="grow">Note from a photo</h1><AiButton /><Show when={photos().length}><button disabled={!!busy()} onClick={() => file.click()}>Add more pages</button></Show></header>
+      <header class="row wrap"><h1 class="grow">Note from a photo</h1><AiButton /><Show when={photos().length}><button disabled={!!busy()} onClick={() => file.click()}>Add more pages</button></Show><button class="ghost" onClick={() => go({ at: "notes" })}>Close</button></header>
       <input ref={file} type="file" hidden multiple accept="image/*" onChange={(e) => { const f = [...(e.currentTarget.files ?? [])]; e.currentTarget.value = ""; void add(f); }} />
       <Show when={photos().length || busy()} fallback={<Empty title="Add a photo of your notes" text="Choose one or more photos, or drop them here. Printed text is read on this laptop, with no internet."><button class="main" onClick={() => file.click()}>Choose photos</button></Empty>}>
         <div class="two" style={{ gap: "24px" }}>

@@ -51,7 +51,7 @@ COMMIT;"#,
     r
 }
 
-pub const VERSION: i64 = 5;
+pub const VERSION: i64 = 7;
 
 /// Version 3: pictures on questions and cards, and the PDF a note came from.
 pub fn upgrade_pictures(c: &Connection) -> rusqlite::Result<()> {
@@ -92,6 +92,59 @@ pub fn upgrade_folder_bytes(c: &Connection) -> rusqlite::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Version 6: a deck can be organised into units and skills, each with its own mastery per
+/// learner, for a kind of practice that always picks the weakest skill rather than a fixed
+/// quiz order. `question` is rebuilt to add `skill_id`, the same way it was rebuilt once
+/// before to add `deck_id`.
+pub fn upgrade_skills(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    let r = c.execute_batch(
+        r#"BEGIN;
+CREATE TABLE unit(id INTEGER PRIMARY KEY, deck_id INTEGER NOT NULL REFERENCES deck(id) ON DELETE CASCADE, pos INTEGER NOT NULL, title TEXT NOT NULL);
+CREATE INDEX unit_deck ON unit(deck_id, pos);
+CREATE TABLE skill(id INTEGER PRIMARY KEY, unit_id INTEGER NOT NULL REFERENCES unit(id) ON DELETE CASCADE, pos INTEGER NOT NULL, title TEXT NOT NULL);
+CREATE INDEX skill_unit ON skill(unit_id, pos);
+CREATE TABLE mastery(
+  learner_id INTEGER NOT NULL REFERENCES learner(id) ON DELETE CASCADE, skill_id INTEGER NOT NULL REFERENCES skill(id) ON DELETE CASCADE,
+  level INTEGER NOT NULL DEFAULT 0, streak INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(learner_id, skill_id)) WITHOUT ROWID;
+CREATE TABLE question3(
+  id INTEGER PRIMARY KEY, lesson_id INTEGER REFERENCES lesson(id) ON DELETE CASCADE,
+  deck_id INTEGER REFERENCES deck(id) ON DELETE CASCADE, skill_id INTEGER REFERENCES skill(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'mcq', prompt TEXT NOT NULL, code TEXT NOT NULL DEFAULT '', options TEXT NOT NULL, answer INTEGER NOT NULL,
+  why TEXT NOT NULL DEFAULT '', at REAL, page INTEGER, picture TEXT, picture_after TEXT,
+  CHECK((lesson_id IS NULL) != (deck_id IS NULL)), CHECK(skill_id IS NULL OR deck_id IS NOT NULL));
+INSERT INTO question3(id,lesson_id,deck_id,kind,prompt,code,options,answer,why,at,page,picture,picture_after)
+  SELECT id,lesson_id,deck_id,kind,prompt,code,options,answer,why,at,page,picture,picture_after FROM question;
+DROP TABLE question;
+ALTER TABLE question3 RENAME TO question;
+CREATE INDEX question_lesson ON question(lesson_id);
+CREATE INDEX question_deck ON question(deck_id);
+CREATE INDEX question_skill ON question(skill_id);
+PRAGMA user_version=6;
+COMMIT;"#,
+    );
+    if r.is_err() {
+        let _ = c.execute_batch("ROLLBACK;");
+    }
+    c.execute_batch("PRAGMA foreign_keys=ON;")?;
+    r
+}
+
+/// Version 7: a day streak per learner, bumped once a day when a lesson is finished.
+pub fn upgrade_streak(c: &Connection) -> rusqlite::Result<()> {
+    let r = c.execute_batch(
+        "BEGIN;
+CREATE TABLE streak(learner_id INTEGER PRIMARY KEY REFERENCES learner(id) ON DELETE CASCADE,
+  current INTEGER NOT NULL DEFAULT 0, longest INTEGER NOT NULL DEFAULT 0, last_day TEXT NOT NULL DEFAULT '');
+PRAGMA user_version=7;
+COMMIT;",
+    );
+    if r.is_err() {
+        let _ = c.execute_batch("ROLLBACK;");
+    }
+    r
 }
 
 // ---------- Notes
@@ -199,6 +252,8 @@ pub struct DeckRow {
     pub right: i64,
     pub cards: i64,
     pub due: i64,
+    /// A topic: broken into units and skills, practised by mastery rather than a fixed quiz.
+    pub has_units: bool,
 }
 
 pub fn decks(c: &Connection, learner: i64, today: &str) -> Res<Vec<DeckRow>> {
@@ -207,10 +262,55 @@ pub fn decks(c: &Connection, learner: i64, today: &str) -> Res<Vec<DeckRow>> {
         (SELECT count(*) FROM question q WHERE q.deck_id=d.id AND EXISTS(SELECT 1 FROM answer a WHERE a.question_id=q.id AND a.learner_id=?1)),
         (SELECT ifnull(sum((SELECT correct FROM answer a WHERE a.question_id=q.id AND a.learner_id=?1 ORDER BY a.id DESC LIMIT 1)),0) FROM question q WHERE q.deck_id=d.id),
         (SELECT count(*) FROM card WHERE deck_id=d.id),
-        (SELECT count(*) FROM card k LEFT JOIN review r ON r.card_id=k.id AND r.learner_id=?1 WHERE k.deck_id=d.id AND (r.due IS NULL OR r.due<=?2))
+        (SELECT count(*) FROM card k LEFT JOIN review r ON r.card_id=k.id AND r.learner_id=?1 WHERE k.deck_id=d.id AND (r.due IS NULL OR r.due<=?2)),
+        EXISTS(SELECT 1 FROM unit WHERE deck_id=d.id)
         FROM deck d ORDER BY d.id DESC", params![learner, today], |r| {
-        Ok(DeckRow { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, source: r.get(3)?, questions: r.get(4)?, answered: r.get(5)?, right: r.get(6)?, cards: r.get(7)?, due: r.get(8)? })
+        Ok(DeckRow { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, source: r.get(3)?, questions: r.get(4)?, answered: r.get(5)?, right: r.get(6)?, cards: r.get(7)?, due: r.get(8)?, has_units: r.get(9)? })
     })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillRow {
+    pub id: i64,
+    pub title: String,
+    pub level: i64,
+    pub mastered: bool,
+    pub items: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitRow {
+    pub title: String,
+    pub skills: Vec<SkillRow>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Topic {
+    pub title: String,
+    pub units: Vec<UnitRow>,
+}
+
+/// A topic's units and skills, with this learner's mastery of each skill.
+pub fn topic(c: &Connection, learner: i64, deck: i64) -> Res<Topic> {
+    let title: String = c.query_row("SELECT title FROM deck WHERE id=?1", [deck], |r| r.get(0)).map_err(|_| "That topic is no longer here.".to_string())?;
+    let unit_rows: Vec<(i64, String)> = all(c, "SELECT id,title FROM unit WHERE deck_id=?1 ORDER BY pos", [deck], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let units = unit_rows.into_iter().map(|(unit_id, title)| -> Res<UnitRow> {
+        let skills = all(
+            c,
+            "SELECT sk.id,sk.title,ifnull(m.level,0),(SELECT count(*) FROM question WHERE skill_id=sk.id)
+             FROM skill sk LEFT JOIN mastery m ON m.skill_id=sk.id AND m.learner_id=?1 WHERE sk.unit_id=?2 ORDER BY sk.pos",
+            params![learner, unit_id],
+            |r| {
+                let level: i64 = r.get(2)?;
+                Ok(SkillRow { id: r.get(0)?, title: r.get(1)?, level, mastered: level >= MASTERED, items: r.get(3)? })
+            },
+        )?;
+        Ok(UnitRow { title, skills })
+    }).collect::<Res<Vec<_>>>()?;
+    Ok(Topic { title, units })
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -247,6 +347,9 @@ fn pictures(a: &Option<String>, b: &Option<String>) -> Res<()> {
 pub enum Home {
     Lesson(i64),
     Deck(i64),
+    /// (deck, skill): a skill's exercises are a deck's questions too, so every existing
+    /// deck-scoped query still finds them.
+    Skill(i64, i64),
 }
 
 pub fn add_question(c: &Connection, home: &Home, q: &NewQuestion) -> Res<()> {
@@ -265,10 +368,14 @@ pub fn add_question(c: &Connection, home: &Home, q: &NewQuestion) -> Res<()> {
         return Err(if q.kind == "gap" { "Mark the gap with ___ and give the missing word." } else { "Fill in at least two answers and mark the right one." }.into());
     }
     pictures(&q.picture, &q.picture_after)?;
-    let (lesson, deck) = match home { Home::Lesson(i) => (Some(i), None), Home::Deck(i) => (None, Some(i)) };
+    let (lesson, deck, skill) = match home {
+        Home::Lesson(i) => (Some(*i), None, None),
+        Home::Deck(i) => (None, Some(*i), None),
+        Home::Skill(d, s) => (None, Some(*d), Some(*s)),
+    };
     let options: Vec<&str> = q.options.iter().map(|o| o.trim()).collect();
-    c.prepare_cached("INSERT INTO question(lesson_id,deck_id,kind,prompt,code,options,answer,why,at,page,picture,picture_after) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)").map_err(e)?
-        .execute(params![lesson, deck, q.kind, q.prompt.trim(), q.code.trim_end(), serde_json::to_string(&options).map_err(e)?, q.answer as i64, q.why.trim(), q.at, q.page, q.picture, q.picture_after]).map_err(e)?;
+    c.prepare_cached("INSERT INTO question(lesson_id,deck_id,skill_id,kind,prompt,code,options,answer,why,at,page,picture,picture_after) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)").map_err(e)?
+        .execute(params![lesson, deck, skill, q.kind, q.prompt.trim(), q.code.trim_end(), serde_json::to_string(&options).map_err(e)?, q.answer as i64, q.why.trim(), q.at, q.page, q.picture, q.picture_after]).map_err(e)?;
     Ok(())
 }
 
@@ -308,11 +415,63 @@ pub fn save_deck(c: &mut Connection, id: Option<i64>, title: &str, cover: &str, 
     Ok(id)
 }
 
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSkill {
+    pub title: String,
+    pub items: Vec<NewQuestion>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NewUnit {
+    pub title: String,
+    pub skills: Vec<NewSkill>,
+}
+
+/// Saves a whole topic in one go: the deck, its units and skills, and every skill's
+/// exercises. All of it is saved, or none of it, the same as `save_deck`. A unit or skill
+/// with nothing usable in it is simply left out, rather than failing the whole save.
+pub fn save_topic(c: &mut Connection, title: &str, cover: &str, doc: Option<i64>, units: &[NewUnit]) -> Res<i64> {
+    if title.trim().is_empty() {
+        return Err("Give it a name.".into());
+    }
+    if !units.iter().any(|u| u.skills.iter().any(|s| !s.items.is_empty())) {
+        return Err("There's nothing to save yet.".into());
+    }
+    let tx = c.transaction().map_err(e)?;
+    tx.execute("INSERT INTO deck(title,cover,doc_id,created_at) VALUES(?1,?2,?3,?4)", params![title.trim(), cover, doc, now()]).map_err(e)?;
+    let deck = tx.last_insert_rowid();
+    let mut next_unit = 0i64;
+    for u in units {
+        if u.skills.iter().all(|s| s.items.is_empty()) {
+            continue;
+        }
+        tx.execute("INSERT INTO unit(deck_id,pos,title) VALUES(?1,?2,?3)", params![deck, next_unit, u.title.trim()]).map_err(e)?;
+        let unit_id = tx.last_insert_rowid();
+        next_unit += 1;
+        let mut next_skill = 0i64;
+        for s in &u.skills {
+            if s.items.is_empty() {
+                continue;
+            }
+            tx.execute("INSERT INTO skill(unit_id,pos,title) VALUES(?1,?2,?3)", params![unit_id, next_skill, s.title.trim()]).map_err(e)?;
+            let skill_id = tx.last_insert_rowid();
+            next_skill += 1;
+            for item in &s.items {
+                add_question(&tx, &Home::Skill(deck, skill_id), item)?;
+            }
+        }
+    }
+    tx.commit().map_err(e)?;
+    Ok(deck)
+}
+
 const QUESTION: &str = "SELECT q.id,q.kind,q.prompt,q.code,q.options,q.answer,q.why,q.at,q.page,
     (SELECT id FROM doc WHERE id=(SELECT doc_id FROM deck WHERE id=q.deck_id) AND learner_id=?1),q.picture,q.picture_after FROM question q";
 
 pub fn questions(c: &Connection, learner: i64, home: &Home) -> Res<Vec<Question>> {
-    let (w, id) = match home { Home::Lesson(i) => ("lesson_id", i), Home::Deck(i) => ("deck_id", i) };
+    let (w, id) = match home { Home::Lesson(i) => ("lesson_id", *i), Home::Deck(i) => ("deck_id", *i), Home::Skill(_, s) => ("skill_id", *s) };
     list(c, &format!("{QUESTION} WHERE q.{w}=?2 ORDER BY q.id"), params![learner, id])
 }
 
@@ -403,6 +562,53 @@ pub fn rate(c: &Connection, learner: i64, card: i64, rating: i64, today: chrono:
     Ok(())
 }
 
+// ---------- Skills
+
+/// The level a skill's mastery reaches before it's left alone: "the fog has lifted".
+pub const MASTERED: i64 = 3;
+
+/// Moves a skill's mastery after an answer: up a level on a right answer (capped at
+/// mastered), down a level on a wrong one. `streak` counts the run of answers in a row,
+/// positive for right, negative for wrong, so `stuck` below can tell a slip from a pattern.
+pub fn mark_skill(c: &Connection, learner: i64, skill: i64, correct: bool) -> Res<(i64, i64)> {
+    let (level, streak): (i64, i64) = c
+        .query_row("SELECT level,streak FROM mastery WHERE learner_id=?1 AND skill_id=?2", params![learner, skill], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional().map_err(e)?.unwrap_or((0, 0));
+    let (level, streak) = if correct {
+        ((level + 1).min(MASTERED), if streak > 0 { streak + 1 } else { 1 })
+    } else {
+        ((level - 1).max(0), if streak < 0 { streak - 1 } else { -1 })
+    };
+    c.execute(
+        "INSERT INTO mastery VALUES(?1,?2,?3,?4,?5) ON CONFLICT(learner_id,skill_id) DO UPDATE SET level=excluded.level,streak=excluded.streak,updated_at=excluded.updated_at",
+        params![learner, skill, level, streak, now()],
+    ).map_err(e)?;
+    Ok((level, streak))
+}
+
+/// Two or more wrong answers in a row, with the skill still short of mastered: worth
+/// showing the explanation instead of just moving on.
+pub fn stuck(level: i64, streak: i64) -> bool {
+    streak <= -2 && level < MASTERED
+}
+
+/// The next exercise to practise in a deck's skills: from whichever skill this learner has
+/// mastered least so far, favouring a question they got wrong or haven't tried over one they
+/// already got right. `None` once every skill in the deck is mastered.
+pub fn next_exercise(c: &Connection, learner: i64, deck: i64) -> Res<Option<Question>> {
+    let found = list(
+        c,
+        &format!(
+            "{QUESTION} JOIN skill sk ON sk.id=q.skill_id LEFT JOIN mastery m ON m.skill_id=sk.id AND m.learner_id=?1
+             LEFT JOIN answer a ON a.id=(SELECT max(id) FROM answer WHERE question_id=q.id AND learner_id=?1)
+             WHERE q.deck_id=?2 AND q.skill_id IS NOT NULL AND ifnull(m.level,0)<?3
+             ORDER BY ifnull(m.level,0), ifnull(m.updated_at,0), CASE a.correct WHEN 0 THEN 0 WHEN 1 THEN 2 ELSE 1 END, random() LIMIT 1"
+        ),
+        params![learner, deck, MASTERED],
+    )?;
+    Ok(found.into_iter().next())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +683,89 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_adds_skills_without_disturbing_a_flat_deck() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(db::SCHEMA).unwrap();
+        db::setup(&c).unwrap(); // a first-release library, brought all the way to the current version
+        let id = save_deck(&mut c, None, "Biology", "art:leaf", None, &[q("mcq", "Where?", &["Thylakoid", "Stroma"])], &[card("1")]).unwrap();
+        let before = questions(&c, 1, &Home::Deck(id)).unwrap();
+        assert_eq!((before[0].kind.as_str(), before.len()), ("mcq", 1), "a flat deck's question is untouched by the skills tables existing");
+
+        let n = |s: &str| c.query_row(s, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n("PRAGMA user_version"), VERSION);
+        assert_eq!(n("SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(n("SELECT count(*) FROM unit"), 0);
+        assert_eq!(n("SELECT count(*) FROM skill"), 0);
+    }
+
+    #[test]
+    fn a_skill_always_belongs_to_a_deck_and_can_have_its_own_mastery() {
+        let c = fresh();
+        c.execute("INSERT INTO deck(id,title,cover,created_at) VALUES(1,'Topic','art:leaf',0)", []).unwrap();
+        c.execute("INSERT INTO unit(id,deck_id,pos,title) VALUES(1,1,0,'Factoring')", []).unwrap();
+        c.execute("INSERT INTO skill(id,unit_id,pos,title) VALUES(1,1,0,'Greatest Common Factor')", []).unwrap();
+        c.execute("INSERT INTO question(deck_id,skill_id,kind,prompt,options,answer) VALUES(1,1,'mcq','?','[\"a\",\"b\"]',0)", []).unwrap();
+        c.execute("INSERT INTO mastery(learner_id,skill_id,level,streak,updated_at) VALUES(1,1,2,2,0)", []).unwrap();
+        assert_eq!(c.query_row("SELECT level FROM mastery WHERE learner_id=1 AND skill_id=1", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        // A skill can't exist on a question that isn't also a deck question.
+        assert!(c.execute("INSERT INTO question(skill_id,kind,prompt,options,answer) VALUES(1,'mcq','?','[\"a\",\"b\"]',0)", []).is_err());
+    }
+
+    /// A deck with two skills, A (one question) and B (two questions), nothing answered yet.
+    /// Returns (connection, skill A, [skill B's two question ids]).
+    fn skills_deck() -> (Connection, i64, [i64; 2]) {
+        let c = fresh();
+        c.execute("INSERT INTO deck(id,title,cover,created_at) VALUES(1,'Topic','art:leaf',0)", []).unwrap();
+        c.execute("INSERT INTO unit(id,deck_id,pos,title) VALUES(1,1,0,'Unit')", []).unwrap();
+        c.execute("INSERT INTO skill(id,unit_id,pos,title) VALUES(1,1,0,'A'),(2,1,1,'B')", []).unwrap();
+        c.execute("INSERT INTO question(id,deck_id,skill_id,kind,prompt,options,answer) VALUES
+            (1,1,1,'mcq','A1','[\"a\",\"b\"]',0),(2,1,2,'mcq','B1','[\"a\",\"b\"]',0),(3,1,2,'mcq','B2','[\"a\",\"b\"]',0)", []).unwrap();
+        (c, 1, [2, 3])
+    }
+
+    #[test]
+    fn mark_skill_moves_level_and_tracks_a_streak_both_ways() {
+        let (c, skill, _) = skills_deck();
+        assert_eq!(mark_skill(&c, 1, skill, true).unwrap(), (1, 1));
+        let (level, streak) = mark_skill(&c, 1, skill, true).unwrap();
+        assert_eq!((level, streak), (2, 2));
+        assert!(!stuck(level, streak), "two rights in a row is progress, not stuck");
+        let (level, streak) = mark_skill(&c, 1, skill, false).unwrap();
+        assert_eq!((level, streak), (1, -1), "one slip doesn't mean stuck yet");
+        assert!(!stuck(level, streak));
+        let (level, streak) = mark_skill(&c, 1, skill, false).unwrap();
+        assert_eq!((level, streak), (0, -2));
+        assert!(stuck(level, streak), "two wrong in a row, still short of mastered");
+        for _ in 0..5 {
+            mark_skill(&c, 1, skill, true).unwrap();
+        }
+        let (level, _) = mark_skill(&c, 1, skill, true).unwrap();
+        assert_eq!(level, MASTERED, "mastery doesn't climb past the cap");
+        assert!(!stuck(MASTERED, 1), "a mastered skill is never stuck");
+    }
+
+    #[test]
+    fn next_exercise_favours_the_weakest_skill_then_a_wrong_or_unanswered_question() {
+        let (c, a, [b1, b2]) = skills_deck();
+        // Skill A is mastered; skill B hasn't been touched, so B is what's offered.
+        for _ in 0..MASTERED {
+            mark_skill(&c, 1, a, true).unwrap();
+        }
+        assert!([b1, b2].contains(&next_exercise(&c, 1, 1).unwrap().unwrap().id), "both of B's questions are untried, so either can come up");
+        // B1 gets answered right: B2, still untried, is now favoured over it.
+        c.execute("INSERT INTO answer(learner_id,question_id,correct,ts) VALUES(1,?1,1,0)", [b1]).unwrap();
+        assert_eq!(next_exercise(&c, 1, 1).unwrap().unwrap().id, b2);
+        // B2 comes back wrong: a wrong answer outranks an untried question.
+        c.execute("INSERT INTO answer(learner_id,question_id,correct,ts) VALUES(1,?1,0,1)", [b2]).unwrap();
+        assert_eq!(next_exercise(&c, 1, 1).unwrap().unwrap().id, b2);
+        // Mastering B too leaves nothing left to practise.
+        mark_skill(&c, 1, 2, true).unwrap();
+        mark_skill(&c, 1, 2, true).unwrap();
+        mark_skill(&c, 1, 2, true).unwrap();
+        assert!(next_exercise(&c, 1, 1).unwrap().is_none());
+    }
+
+    #[test]
     fn notes_save_search_and_stay_private() {
         let c = fresh();
         c.execute("INSERT INTO learner(name) VALUES('Two')", []).unwrap();
@@ -516,6 +805,33 @@ mod tests {
         c.execute("INSERT INTO answer(learner_id,question_id,correct,ts) VALUES(1,?1,0,0)", [got[2].id]).unwrap();
         let m = mixed(&c, 1, 10).unwrap();
         assert_eq!(m.iter().map(|x| x.id).collect::<Vec<_>>(), [got[2].id, got[1].id, got[0].id]);
+    }
+
+    #[test]
+    fn a_topic_saves_its_units_and_skills_whole_or_not_at_all_and_stays_a_deck_too() {
+        let mut c = fresh();
+        let units = [
+            NewUnit { title: "Factoring".into(), skills: vec![
+                NewSkill { title: "GCF".into(), items: vec![q("mcq", "GCF?", &["3", "6"])] },
+                NewSkill { title: "Empty".into(), items: vec![] }, // no usable items: left out
+            ] },
+            NewUnit { title: "No skills".into(), skills: vec![] }, // left out entirely
+        ];
+        let id = save_topic(&mut c, "Quadratics", "art:leaf", None, &units).unwrap();
+        // A topic is a deck underneath: the existing deck machinery finds it unmodified.
+        assert_eq!(decks(&c, 1, "2026-12-27").unwrap()[0].questions, 1);
+        let got = questions(&c, 1, &Home::Deck(id)).unwrap();
+        assert_eq!(got.len(), 1, "the empty skill and the skill-less unit didn't make it in");
+        let skill: i64 = c.query_row("SELECT skill_id FROM question WHERE id=?1", [got[0].id], |r| r.get(0)).unwrap();
+        assert_eq!(questions(&c, 1, &Home::Skill(id, skill)).unwrap()[0].id, got[0].id);
+        assert_eq!(c.query_row("SELECT count(*) FROM unit WHERE deck_id=?1", [id], |r| r.get::<_, i64>(0)).unwrap(), 1, "only the unit with a usable skill was kept");
+
+        // A bad item fails the whole topic, leaving nothing behind.
+        let bad = [NewUnit { title: "U".into(), skills: vec![NewSkill { title: "S".into(), items: vec![q("mcq", "?", &["one"])] }] }];
+        assert!(save_topic(&mut c, "Bad", "art:leaf", None, &bad).is_err());
+        assert_eq!(c.query_row("SELECT count(*) FROM deck", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "the failed save left no half-made deck behind");
+
+        assert!(save_topic(&mut c, "Nothing", "art:leaf", None, &[NewUnit { title: "U".into(), skills: vec![] }]).is_err());
     }
 
     #[test]

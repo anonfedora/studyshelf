@@ -58,6 +58,16 @@ In **Offline**, under "Your library", **Export library** saves everything — co
 
 **Practice** collects every question you've gotten wrong, from lessons and decks alike, into a "Mistakes" quiz. A question drops off the list once you get it right twice in a row, on two different days — getting it right twice in one sitting doesn't count.
 
+## Skills
+
+Alongside Quiz, Cards and Mistakes, **Make** can turn a PDF, typed notes, or just a topic you type in with no material at all, into a **topic of skills**: a breakdown into units and skills, each with its own exercises, which you check and can trim before it's saved. Practising it always serves whichever skill you're weakest on next, rather than a fixed order, and a skill counts as mastered after enough right answers in a row.
+
+A topic made from a typed topic alone, with nothing behind it, says so next to its name — the AI is working from general knowledge rather than material you gave it, unlike everywhere else in the app.
+
+## Streak
+
+Finishing a lesson — watching it through, or marking it done — counts that day towards a streak, shown on **Progress**. Finishing more than one lesson in a day only counts once; missing a day resets the streak to 1, not 0, and the longest run you've had is kept alongside the current one.
+
 ## When a folder course can't find its folder
 
 If a folder of videos gets moved, renamed, or arrives on a new computer through Export/Import, its course says "Can't find its folder" in the Library. Open its options and choose **Find folder**: it matches each lesson to its new folder by the path it used to have, then by file name and size, and shows how many matched before you confirm. Progress, notes and questions are always kept, matched or not.
@@ -91,7 +101,7 @@ The text inside a PDF usually scrambles formulas. StudyShelf points out those pa
 
 | Command | What it checks |
 |---|---|
-| `cd src-tauri && cargo test` | Library, upgrade, downloads, card schedule, AI connection, export/import, protected keys, moved folders |
+| `cd src-tauri && cargo test` | Library, upgrade, downloads, card schedule, skills and streaks, AI connection, export/import, protected keys, moved folders |
 | `npm test` | Marking, pasted questions, AI answers, Word files, quiz and card screens |
 | `npm run test:app` | Opens the real app and uses it, with a stand-in AI service |
 
@@ -101,11 +111,11 @@ The last one runs on Linux and Windows only, because macOS has no way to drive a
 
 | Part | File |
 |---|---|
-| Database, search, recommendations | `src-tauri/src/db.rs` |
+| Database, search, recommendations, streak | `src-tauri/src/db.rs` |
 | YouTube, Vimeo, Internet Archive, links, folders | `src-tauri/src/sources.rs` |
 | Downloads | `src-tauri/src/downloads.rs` |
 | Local video server and web players | `src-tauri/src/media.rs` |
-| Notes, decks, flashcard schedule, mistakes | `src-tauri/src/study.rs` |
+| Notes, decks, flashcard schedule, mistakes, skills and mastery | `src-tauri/src/study.rs` |
 | AI connection | `src-tauri/src/ai.rs` |
 | Export and import | `src-tauri/src/backup.rs` |
 | Keychain / Credential Manager | `src-tauri/src/keys.rs` |

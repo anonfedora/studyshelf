@@ -2,7 +2,7 @@ import { For, Show, createMemo, createResource, createSignal, onCleanup } from "
 import { type Question, attempt, call, clock, go, learner, many, recall, remember } from "./api";
 import { isMaths } from "./maths";
 import { Answer, Picture, Rich } from "./rich";
-import { gapRight } from "./study";
+import { good, given } from "./study";
 import { Bar, Chips, Empty } from "./ui";
 
 export type QuizProps = { title: string; lesson?: number; course?: number; deck?: number; mode?: string; write?: (list: () => Question[], set: (q: Question[]) => void) => unknown };
@@ -13,8 +13,6 @@ type Reply = { pick: number | null; typed: string; checked: boolean; late: boole
 const start: Rules = { limit: "No limit", minutes: 0, seconds: 30, show: "After each one", mix: false };
 const saved = (): Rules => { try { return { ...start, ...JSON.parse(recall("quiz") ?? "{}"), minutes: 0 }; } catch { return start; } };
 const shuffle = <T,>(l: T[]) => { const a = [...l]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
-const good = (q: Question, r: Reply) => (q.kind === "gap" ? gapRight(r.typed, q.options) : r.pick === q.answer);
-const given = (q: Question, r: Reply) => (q.kind === "gap" ? !!r.typed.trim() : r.pick !== null);
 
 export function Quiz(p: QuizProps) {
   const load = () => (p.mode === "mixed" ? call<Question[]>("questions_mixed", { learner: learner() })

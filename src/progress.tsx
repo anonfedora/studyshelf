@@ -1,19 +1,31 @@
 import { For, Show, createResource } from "solid-js";
-import { type Course, call, go, learner, learners, pct, pickLearner } from "./api";
+import { type Course, type Streak, call, go, learner, learners, many, pct, pickLearner } from "./api";
 import { Bar, Cover, Empty } from "./ui";
 
 export function Progress() {
   const [data] = createResource(learner, async (id) => {
-    const [week, shelf] = await Promise.all([call<{ day: string; minutes: number }[]>("week", { learner: id }), call<{ courses: Course[] }>("shelf", { learner: id })]);
-    return { week, courses: shelf.courses };
+    const [week, shelf, streak] = await Promise.all([
+      call<{ day: string; minutes: number }[]>("week", { learner: id }),
+      call<{ courses: Course[] }>("shelf", { learner: id }),
+      call<Streak>("streak", { learner: id }),
+    ]);
+    return { week, courses: shelf.courses, streak };
   });
   const sum = () => data.latest!.week.reduce((a, d) => a + d.minutes, 0);
   const top = () => Math.max(1, ...data.latest!.week.map((d) => d.minutes));
   return (
     <main class="screen">
-      <header class="row wrap" style={{ gap: "8px" }}><h1 class="grow">Progress</h1><Show when={learners().length > 1}><For each={learners()}>{(l) => <button class="chip" aria-pressed={l.id === learner()} onClick={() => pickLearner(l.id)}>{l.name}</button>}</For></Show></header>
+      <header class="row wrap" style={{ gap: "8px" }}>
+        <h1 class="grow">Progress</h1>
+        <Show when={learners().length > 1}><For each={learners()}>{(l) => <button class="chip" aria-pressed={l.id === learner()} onClick={() => pickLearner(l.id)}>{l.name}</button>}</For></Show>
+      </header>
       <Show when={data.latest}>
         <div class="two">
+          <section class="card col" style={{ flex: "1 1 180px" }}>
+            <p style={{ "font-size": "40px", "line-height": 1.05, "font-weight": 600, "letter-spacing": "-.02em" }}>{data.latest!.streak.current}</p>
+            <p class="soft" style={{ margin: "6px 0 24px" }}>{data.latest!.streak.current > 0 ? `day${data.latest!.streak.current === 1 ? "" : "s"} in a row` : "finish a lesson to start a streak"}</p>
+            <p class="soft small">Best: {many(data.latest!.streak.longest, "day")}</p>
+          </section>
           <section class="card col" style={{ flex: "1 1 420px" }}>
             <p style={{ "font-size": "40px", "line-height": 1.05, "font-weight": 600, "letter-spacing": "-.02em" }}>{sum() >= 60 ? `${Math.floor(sum() / 60)} h ${sum() % 60} min` : `${sum()} min`}</p>
             <p class="soft" style={{ margin: "6px 0 24px" }}>watched in the last 7 days, on {data.latest!.week.filter((d) => d.minutes).length} of them</p>

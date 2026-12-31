@@ -16,6 +16,7 @@ import { Notes } from "../src/notes";
 import { Library } from "../src/library";
 import { Offline } from "../src/offline";
 import { Cards, Practice } from "../src/practice";
+import { Progress } from "../src/progress";
 import { Quiz } from "../src/quiz";
 
 const sent = (c: string) => calls.filter(([x]) => x === c).map(([, a]) => a);
@@ -283,6 +284,73 @@ it("exports the library, and imports one back after showing what's in it", async
   await waitFor(() => expect(reload).toHaveBeenCalled());
 });
 
+it("makes a topic of skills, lets you trim the outline, and saves it", async () => {
+  const reply = JSON.stringify({
+    title: "Quadratic Equations",
+    units: [{ title: "Factoring", skills: [
+      { title: "GCF", items: [{ type: "mcq", question: "GCF of 6 and 9?", options: ["3", "6", "9", "1"], why: "w" }] },
+      { title: "Trinomials", items: [{ type: "tf", statement: "S", answer: true }] },
+    ] }],
+  });
+  Object.assign(answers, { notebook: () => ({ docs: [], lessons: [] }), ai_ask: () => reply, topic_save: () => 9 });
+  render(() => <Make />);
+  click("Make a topic of skills");
+  fireEvent.input(screen.getByLabelText("What do you want to learn?"), { target: { value: "Quadratic equations" } });
+  click("Break it into skills");
+  await screen.findByText("Trinomials");
+  screen.getByText("1 unit, 2 skills. Here's the outline — remove anything that doesn't belong before saving.");
+  click("Remove Trinomials");
+  await waitFor(() => expect(screen.queryByText("Trinomials")).toBeNull());
+  screen.getByText(/1 unit, 1 skill\./);
+  click("Create");
+  await waitFor(() => expect(sent("topic_save")).toHaveLength(1));
+  const saved = sent("topic_save")[0] as { title: string; units: { skills: { title: string }[] }[] };
+  expect(saved.title).toBe("Quadratic Equations");
+  expect(saved.units[0].skills.map((s) => s.title)).toEqual(["GCF"]);
+});
+
+it("making a topic from a note sends every page, not just the first", async () => {
+  const doc = { id: 5, kind: "file", title: "Chapter 4", source: "ch4.pdf", text: "Page one text\fPage two text\fPage three text", summary: "", photos: [], lessonId: null };
+  const reply = JSON.stringify({ title: "Chapter 4", units: [{ title: "U", skills: [{ title: "S", items: [{ type: "tf", statement: "x", answer: true }] }] }] });
+  Object.assign(answers, { notebook: () => ({ docs: [doc], lessons: [] }), doc_open: () => doc, ai_ask: () => reply, topic_save: () => 1 });
+  render(() => <Make />);
+  click("Make a topic of skills");
+  click("From a note");
+  const select = screen.getByLabelText("Note or PDF") as HTMLSelectElement;
+  await waitFor(() => expect(select.options.length).toBe(2)); // "Choose one" + the note, once the notebook resource resolves
+  fireEvent.change(select, { target: { value: "5" } });
+  await waitFor(() => expect((screen.getByRole("button", { name: "Break it into skills" }) as HTMLButtonElement).disabled).toBe(false));
+  click("Break it into skills");
+  await waitFor(() => expect(sent("ai_ask")).toHaveLength(1));
+  const prompt = sent("ai_ask")[0].prompt as string;
+  expect(prompt).toContain("[Page 1]\nPage one text");
+  expect(prompt).toContain("[Page 2]\nPage two text");
+  expect(prompt).toContain("[Page 3]\nPage three text");
+});
+
+it("practises skills one at a time, adapting as mastery moves, until everything's mastered", async () => {
+  const q1 = { ...base, id: 1, kind: "tf", prompt: "Is it true?", options: ["True", "False"], answer: 0 };
+  const q2 = { ...q1, id: 2, prompt: "Another one?" };
+  let turn = 0;
+  Object.assign(answers, {
+    topic_overview: () => ({ title: "T", units: [{ title: "U", skills: [{ id: 1, title: "S", level: 0, mastered: false, items: 2 }] }] }),
+    topic_next: () => [{ question: q1, skill: "S" }, { question: q2, skill: "S" }, null][turn++],
+    skill_answer: () => ({ level: 1, mastered: false, stuck: false }),
+  });
+  render(() => <Practice deck={1} title="Topic" mode="skills" />);
+  await screen.findByText("Is it true?");
+  screen.getByText("S");
+  click("True"); click("Check answer");
+  await screen.findByText("That's right");
+  click("Next");
+  await screen.findByText("Another one?");
+  click("True"); click("Check answer");
+  await screen.findByText("That's right");
+  click("Next");
+  await screen.findByText("Every skill here is mastered");
+  expect(sent("skill_answer")).toHaveLength(2);
+});
+
 it("formulas are drawn, and nothing in one can run", async () => {
   answers.questions = () => [{ ...base, id: 1, kind: "mcq", prompt: "Solve $\\frac{1}{2}x=3$ for $5", options: ["$x=6$", "$\\href{javascript:alert(1)}{x}$", "$\\broken{$", "<img src=x onerror=alert(1)>"], answer: 0 }];
   const { container } = render(() => <Quiz deck={9} title="Maths" />);
@@ -291,4 +359,17 @@ it("formulas are drawn, and nothing in one can run", async () => {
   expect(container.textContent).toContain("for $5");
   expect(container.querySelector("a,img[src=x]")).toBeNull();
   expect(container.textContent).toContain("$\\broken{$".slice(1, -1));
+});
+
+it("shows the current streak on the Progress screen, or that there isn't one yet", async () => {
+  Object.assign(answers, { week: () => [{ day: "Mon", minutes: 0 }], shelf: () => ({ courses: [] }), streak: () => ({ current: 3, longest: 5 }) });
+  const r1 = render(() => <Progress />);
+  await r1.findByText("3");
+  r1.getByText("days in a row");
+  r1.getByText("Best: 5 days");
+  cleanup();
+
+  answers.streak = () => ({ current: 0, longest: 0 });
+  const r2 = render(() => <Progress />);
+  await r2.findByText("finish a lesson to start a streak");
 });

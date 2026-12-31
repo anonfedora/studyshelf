@@ -547,6 +547,53 @@ fn deck_delete(s: App, id: i64) -> Res<()> {
     Ok(())
 }
 
+/// Saves a whole topic (a deck broken into units and skills) in one go.
+#[tauri::command(async)]
+fn topic_save(s: App, title: String, cover: String, doc: Option<i64>, units: Vec<study::NewUnit>) -> Res<i64> {
+    study::save_topic(&mut s.db.lock(), &title, &cover, doc, &units)
+}
+
+#[tauri::command(async)]
+fn topic_overview(s: App, learner: i64, deck: i64) -> Res<study::Topic> {
+    study::topic(&s.db.lock(), learner, deck)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NextExercise {
+    question: db::Question,
+    skill: String,
+}
+
+/// The next skill exercise to practise in a topic, or `None` once every skill is mastered.
+#[tauri::command(async)]
+fn topic_next(s: App, learner: i64, deck: i64) -> Res<Option<NextExercise>> {
+    let c = s.db.lock();
+    let Some(question) = study::next_exercise(&c, learner, deck)? else { return Ok(None) };
+    let skill: String = c.query_row("SELECT sk.title FROM skill sk JOIN question q ON q.skill_id=sk.id WHERE q.id=?1", [question.id], |r| r.get(0)).map_err(e)?;
+    Ok(Some(NextExercise { question, skill }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillMoved {
+    level: i64,
+    mastered: bool,
+    /// Two or more wrong in a row: worth showing the explanation instead of just moving on.
+    stuck: bool,
+}
+
+/// Answers one skill exercise: records the answer and moves that skill's mastery.
+#[tauri::command(async)]
+fn skill_answer(s: App, learner: i64, question: i64, correct: bool) -> Res<SkillMoved> {
+    let c = s.db.lock();
+    let skill: Option<i64> = c.query_row("SELECT skill_id FROM question WHERE id=?1", [question], |r| r.get(0)).map_err(e)?;
+    let skill = skill.ok_or("That question isn't part of a skill.")?;
+    c.execute("INSERT INTO answer(learner_id,question_id,correct,ts) VALUES(?1,?2,?3,?4)", params![learner, question, correct, db::now()]).map_err(e)?;
+    let (level, streak) = study::mark_skill(&c, learner, skill, correct)?;
+    Ok(SkillMoved { level, mastered: level >= study::MASTERED, stuck: study::stuck(level, streak) })
+}
+
 #[tauri::command(async)]
 fn cards(s: App, learner: i64, deck: Option<i64>, every: bool) -> Res<Vec<study::Card>> {
     study::cards(&s.db.lock(), learner, deck, every, &db::today())
@@ -652,6 +699,11 @@ fn folder_find_confirm(s: App) -> Res<()> {
 #[tauri::command(async)]
 fn week(s: App, learner: i64) -> Res<Vec<db::Day>> {
     db::week(&s.db.lock(), learner)
+}
+
+#[tauri::command(async)]
+fn streak(s: App, learner: i64) -> Res<db::Streak> {
+    db::streak(&s.db.lock(), learner, &db::today())
 }
 
 #[tauri::command(async)]
@@ -786,11 +838,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             boot, setting_save, learner_save, shelf, course_open, course_preview, course_create, course_update, course_quality, course_delete,
             course_refresh, progress_save, lesson_done, lesson_left, lessons_add, notes, note_add, note_delete, practice, questions, questions_mixed, questions_mistakes, mistakes_count, questions_add,
-            question_delete, answer_add, week, search_mine, search_web, recommend, pictures, picture_save, offline, download, downloads_pause,
+            question_delete, answer_add, week, streak, search_mine, search_web, recommend, pictures, picture_save, offline, download, downloads_pause,
             download_retry, download_cancel, saved_remove, notebook, doc_open, doc_save, doc_delete, photo_save, web_page, note_export,
             print_page, file_save, doc_file, answers_add, ai_ask, decks, deck_save, deck_rename, deck_delete, cards, card_rate, card_delete,
             library_export, library_import_pick, library_import_cancel, library_import_confirm,
-            folder_find, folder_find_cancel, folder_find_confirm
+            folder_find, folder_find_cancel, folder_find_confirm,
+            topic_save, topic_overview, topic_next, skill_answer
         ])
         .run(tauri::generate_context!());
     if let Err(err) = result {

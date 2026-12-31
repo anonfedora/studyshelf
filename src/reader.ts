@@ -27,9 +27,30 @@ export async function readFile(f: File, step: Step, signal?: AbortSignal): Promi
   throw new Error(kind === "doc" ? "This is an old Word file. Open it in Word, save it as .docx, and bring that in." : "Bring in a PDF, Word (.docx), text or Markdown file.");
 }
 
+// Loaded as a plain classic script, not an ES module: pdf.js's newer versions always
+// spin up their worker with `new Worker(url, { type: "module" })`, which some WKWebView
+// builds can't complete a handshake with (it starts a task, then kills it mid-flight).
+// This older build's worker is a classic (non-module) Worker, which doesn't hit that.
+let pdfjs: Promise<typeof import("pdfjs-dist/legacy/build/pdf")> | undefined;
+function loadPdfjs() {
+  pdfjs ??= (async () => {
+    const src = (await import("pdfjs-dist/legacy/build/pdf.min.js?url")).default;
+    await new Promise<void>((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = src;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error("Couldn't load the PDF reader."));
+      document.head.appendChild(s);
+    });
+    const lib = (globalThis as unknown as { pdfjsLib: typeof import("pdfjs-dist/legacy/build/pdf") }).pdfjsLib;
+    lib.GlobalWorkerOptions.workerSrc = (await import("pdfjs-dist/legacy/build/pdf.worker.min.js?url")).default;
+    return lib;
+  })();
+  return pdfjs;
+}
+
 async function openPdf(data: Uint8Array) {
-  const pdf = await import("pdfjs-dist/legacy/build/pdf.min.mjs");
-  pdf.GlobalWorkerOptions.workerSrc = (await import("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url")).default;
+  const pdf = await loadPdfjs();
   return pdf.getDocument({ data, disableFontFace: true });
 }
 
@@ -42,7 +63,7 @@ export async function pdfPages(doc: number, pages: number[], use: (c: HTMLCanvas
       stop(signal);
       const p = await d.getPage(n), one = p.getViewport({ scale: 1 }), v = p.getViewport({ scale: 1900 / Math.max(one.width, one.height) }), c = document.createElement("canvas");
       c.width = v.width; c.height = v.height;
-      await p.render({ canvas: c, viewport: v }).promise;
+      await p.render({ canvasContext: c.getContext("2d")!, viewport: v }).promise;
       await use(c, n);
       p.cleanup();
     }
@@ -84,7 +105,7 @@ async function readPdf(f: File, step: Step, signal?: AbortSignal): Promise<Read>
       step(`This PDF is scanned. Reading picture ${i + 1} of ${scanned.length}`);
       const p = await doc.getPage(n), v = p.getViewport({ scale: 2 }), c = document.createElement("canvas");
       c.width = v.width; c.height = v.height;
-      await p.render({ canvas: c, viewport: v }).promise;
+      await p.render({ canvasContext: c.getContext("2d")!, viewport: v }).promise;
       pages[n - 1] = (await readPhoto(c)).text;
       c.width = c.height = 0;
       p.cleanup();

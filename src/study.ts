@@ -47,6 +47,13 @@ export function gapRight(typed: string, accepted: string[]): boolean {
   });
 }
 
+/** Any question a learner picks or types an answer to: a multiple-choice, true/false or gap item. */
+type Checkable = { kind: "mcq" | "tf" | "gap"; options: string[]; answer: number };
+type Given = { pick: number | null; typed: string };
+
+export const good = (q: Checkable, r: Given) => (q.kind === "gap" ? gapRight(r.typed, q.options) : r.pick === q.answer);
+export const given = (q: Checkable, r: Given) => (q.kind === "gap" ? !!r.typed.trim() : r.pick !== null);
+
 // ---------- Questions pasted by hand
 
 const tf = (o: string[]) => o.length === 2 && plain(o[0]) === "true" && plain(o[1]) === "false";
@@ -118,44 +125,115 @@ const slashes = (t: string) => t.replace(/\\\\|\\(?=(?:[ac-eg-mo-qsv-zA-Z(\[),;:
 
 const list = (x: unknown) => (Array.isArray(x) ? x.map(str).filter(Boolean) : []);
 
-/** Reads the AI's JSON, keeps what's usable and says how many it had to leave out. */
-export function readItems(reply: string, pages: number[], random: () => number = Math.random): { items: Item[]; dropped: number } {
+/** Cuts the JSON out of a reply and mends the common ways an AI breaks it. */
+function parseReply(reply: string): unknown {
   const a = reply.search(/[[{]/), b = Math.max(reply.lastIndexOf("}"), reply.lastIndexOf("]"));
   let data: unknown;
   const cut = a >= 0 && b > a ? reply.slice(a, b + 1) : "";
   for (const t of [slashes(cut), slashes(cut).replace(/[\u201c\u201d]/g, '"').replace(/,\s*([}\]])/g, "$1")]) {
     try { data = JSON.parse(t); break; } catch { /* try the mended copy */ }
   }
-  const raw = Array.isArray(data) ? data : (data as { items?: unknown } | undefined)?.items;
-  if (!Array.isArray(raw)) throw new Error("The answer wasn't in the form the app needs. Copy the whole answer, or try again.");
-  const items: Item[] = [], seen = new Set<string>();
-  for (const r of raw as Record<string, unknown>[]) {
-    if (!r || typeof r !== "object") continue;
-    const page = pages.includes(Number(r.page)) ? Number(r.page) : null, why = str(r.why), type = str(r.type);
-    let it: Item | undefined;
-    if (type === "mcq") {
-      const o = [...new Set(list(r.options))].slice(0, 6), right = o[0], prompt = str(r.question);
-      if (prompt && o.length >= 2) {
-        for (let i = o.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [o[i], o[j]] = [o[j], o[i]]; }
-        it = { kind: "mcq", prompt, code: str(r.code), options: o, answer: o.indexOf(right), why, page };
-      }
-    } else if (type === "tf") {
-      const v = typeof r.answer === "boolean" ? r.answer : /^(true|false)$/i.test(str(r.answer)) ? /^true$/i.test(str(r.answer)) : null, prompt = str(r.statement) || str(r.question);
-      if (prompt && v !== null) it = { kind: "tf", prompt, code: str(r.code), options: ["True", "False"], answer: v ? 0 : 1, why, page };
-    } else if (type === "gap") {
-      const prompt = (str(r.sentence) || str(r.question)).replace(/_{2,}/g, "___"), o = [...list(r.answers), str(r.answer)].filter(Boolean);
-      // A box can't be typed into inside a formula.
-      const loose = (prompt.split("___")[0].match(/\$/g) ?? []).length % 2 === 0;
-      if (prompt.split("___").length === 2 && loose && o.length) it = { kind: "gap", prompt, code: str(r.code), options: [...new Set(o)], answer: 0, why, page };
-    } else if (type === "card") {
-      const front = str(r.front), back = str(r.back);
-      if (front && back) it = { kind: "card", front, back, page };
+  return data;
+}
+
+/** The array at `data[key]`, or `data` itself when it's already the array. Never throws: a
+ * missing or malformed nested list just means nothing was usable there. */
+function arr(data: unknown, key: string): Record<string, unknown>[] {
+  const raw = Array.isArray(data) ? data : (data as Record<string, unknown> | undefined)?.[key];
+  return Array.isArray(raw) ? (raw as Record<string, unknown>[]) : [];
+}
+
+/** Turns one of the AI's JSON rows into a question or card, or nothing if it's unusable. */
+function readItem(r: Record<string, unknown>, pages: number[], random: () => number): Item | undefined {
+  if (!r || typeof r !== "object") return undefined;
+  const page = pages.includes(Number(r.page)) ? Number(r.page) : null, why = str(r.why), type = str(r.type);
+  if (type === "mcq") {
+    const o = [...new Set(list(r.options))].slice(0, 6), right = o[0], prompt = str(r.question);
+    if (prompt && o.length >= 2) {
+      for (let i = o.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [o[i], o[j]] = [o[j], o[i]]; }
+      return { kind: "mcq", prompt, code: str(r.code), options: o, answer: o.indexOf(right), why, page };
     }
+  } else if (type === "tf") {
+    const v = typeof r.answer === "boolean" ? r.answer : /^(true|false)$/i.test(str(r.answer)) ? /^true$/i.test(str(r.answer)) : null, prompt = str(r.statement) || str(r.question);
+    if (prompt && v !== null) return { kind: "tf", prompt, code: str(r.code), options: ["True", "False"], answer: v ? 0 : 1, why, page };
+  } else if (type === "gap") {
+    const prompt = (str(r.sentence) || str(r.question)).replace(/_{2,}/g, "___"), o = [...list(r.answers), str(r.answer)].filter(Boolean);
+    // A box can't be typed into inside a formula.
+    const loose = (prompt.split("___")[0].match(/\$/g) ?? []).length % 2 === 0;
+    if (prompt.split("___").length === 2 && loose && o.length) return { kind: "gap", prompt, code: str(r.code), options: [...new Set(o)], answer: 0, why, page };
+  } else if (type === "card") {
+    const front = str(r.front), back = str(r.back);
+    if (front && back) return { kind: "card", front, back, page };
+  }
+  return undefined;
+}
+
+/** Reads the AI's JSON, keeps what's usable and says how many it had to leave out. */
+export function readItems(reply: string, pages: number[], random: () => number = Math.random): { items: Item[]; dropped: number } {
+  const raw = arr(parseReply(reply), "items");
+  if (!raw.length) throw new Error("The answer wasn't in the form the app needs. Copy the whole answer, or try again.");
+  const items: Item[] = [], seen = new Set<string>();
+  for (const r of raw) {
+    const it = readItem(r, pages, random);
     const id = it && plain(it.kind === "card" ? it.front : it.prompt);
     if (it && id && !seen.has(it.kind + id)) { seen.add(it.kind + id); items.push(it); }
   }
   if (!items.length) throw new Error("There were no usable questions in that answer. Try again, or choose other pages.");
   return { items, dropped: raw.length - items.length };
+}
+
+// ---------- Skills: a topic broken into units, each with a few skills to master
+
+export type Skill = { title: string; items: Asked[] };
+export type Unit = { title: string; skills: Skill[] };
+export type Topic = { title: string; units: Unit[] };
+
+/** `pages` for grounded material (so the AI sees the same page structure `makePrompt` gives
+ * it, and is told to draw from all of it, not just the start); a bare topic string otherwise.
+ * `grounded` is false for a bare topic with no material: the AI is working from its own
+ * knowledge, not something the learner supplied, which the app has to be upfront about. */
+export function topicPrompt(input: { n: number; text: string }[] | string, grounded: boolean, level: string): string {
+  const material = grounded
+    ? fence((input as { n: number; text: string }[]).map((p) => `[Page ${p.n}]\n${p.text.trim()}`).join("\n\n"))
+    : `Topic: ${(input as string).trim()}`;
+  const from = grounded
+    ? "Make this from the study material below. It covers more than one page: spread the units and skills across all of it, not just the first page or two."
+    : "Make this about the topic below, using your own knowledge: the student hasn't given you material to check facts against, so take extra care not to invent specifics (dates, names, numbers) you aren't sure of.";
+  return `${from} Break it into 2 to 4 units, each with 2 to 4 skills a student needs to master to understand it, and write 4 to 6 ${level.toLowerCase()} practice exercises for each skill.
+
+Reply with JSON alone, in the form {"title":"\u2026","units":[{"title":"\u2026","skills":[{"title":"\u2026","items":[\u2026]}]}]}, where each item is one of:
+- {"type":"mcq","question":"\u2026","options":["right answer","wrong","wrong","wrong"],"why":"\u2026"}. Put the right answer first; the app mixes them. Wrong answers must be believable but clearly wrong
+- {"type":"tf","statement":"\u2026","answer":true,"why":"\u2026"}. About half should be false
+- {"type":"gap","sentence":"\u2026 ___ \u2026","answers":["missing word","other accepted spelling"],"why":"\u2026"}. One gap in each, and only one word or short term can fit it
+
+Rules: cover different ideas, with no repeats, spread evenly so no part of the source is neglected. "why" is one short sentence. Write every formula in LaTeX between $ signs, and double each backslash because this is JSON. Never put a gap inside a formula; in "answers", write maths the way a person types it, like x^2, 1/2 or sqrt(2), and list other correct forms with and without the unit. Each unit and skill title should be short, a few words. Keep the language of the input. Reply with JSON alone.
+
+${material}`;
+}
+
+/** Reads the AI's unit/skill breakdown. A unit, skill or item that doesn't parse is simply
+ * left out, the same way a single bad question is left out of `readItems`. */
+export function readTopic(reply: string, random: () => number = Math.random): Topic {
+  const data = parseReply(reply);
+  const title = str((data as Record<string, unknown> | undefined)?.title) || "Topic";
+  const seen = new Set<string>();
+  const asked = (r: Record<string, unknown>): Asked | undefined => {
+    const it = readItem(r, [], random);
+    return it && it.kind !== "card" ? it : undefined;
+  };
+  const units: Unit[] = arr(data, "units").map((u) => ({
+    title: str(u.title) || "Unit",
+    skills: arr(u, "skills").map((s) => ({
+      title: str(s.title) || "Skill",
+      items: arr(s, "items").flatMap((r) => {
+        const it = asked(r), id = it && plain(it.prompt);
+        if (it && id && !seen.has(it.kind + id)) { seen.add(it.kind + id); return [it]; }
+        return [];
+      }),
+    })).filter((s) => s.items.length),
+  })).filter((u) => u.skills.length);
+  if (!units.length) throw new Error("There were no usable skills in that answer. Try again, or describe the topic differently.");
+  return { title, units };
 }
 
 /** Takes the [?] marks out of a read page and lists the words they followed. */

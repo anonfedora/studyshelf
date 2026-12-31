@@ -1,12 +1,12 @@
 import { PictureField, type Pics } from "./picture";
 import { Quiz } from "./quiz";
-import { Picture, Preview, Rich } from "./rich";
+import { Answer, Picture, Preview, Rich } from "./rich";
 import { For, Match, Show, Switch, createResource, createSignal, onCleanup, onMount } from "solid-js";
-import { base, type Card, type Deck, type Practice as Row, type Question, attempt, call, go, learner, many, say } from "./api";
-import { type Asked, kindName, parseCards, parseSet } from "./study";
+import { base, type Card, type Deck, type NextExercise, type Practice as Row, type Question, type SkillMoved, type TopicOverview, attempt, call, go, learner, many, say } from "./api";
+import { type Asked, good, given, kindName, parseCards, parseSet } from "./study";
 import { Bar, Chips, Cover, Empty } from "./ui";
 
-type P = { lesson?: number; title?: string; course?: number; deck?: number; mode?: "quiz" | "cards" | "edit" | "mixed" | "mistakes" | "due"; write?: boolean };
+type P = { lesson?: number; title?: string; course?: number; deck?: number; mode?: "quiz" | "cards" | "edit" | "mixed" | "mistakes" | "skills" | "due"; write?: boolean };
 
 export function Practice(p: P) {
   return (
@@ -15,6 +15,7 @@ export function Practice(p: P) {
       <Match when={p.mode === "due" || p.mode === "cards"}><Cards deck={p.deck} title={p.title ?? "Review"} /></Match>
       <Match when={p.mode === "mixed"}><Quiz mode="mixed" title="Mixed quiz" /></Match>
       <Match when={p.mode === "mistakes"}><Quiz mode="mistakes" title="Mistakes" /></Match>
+      <Match when={p.mode === "skills"}><SkillsPractice deck={p.deck!} title={p.title!} /></Match>
       <Match when={p.mode === "edit"}><DeckEdit deck={p.deck!} title={p.title!} /></Match>
       <Match when={p.lesson || p.deck}><Quiz lesson={p.lesson} course={p.course} deck={p.deck} title={p.title ?? "Exercises"} write={p.lesson ? (list, set) => <Write lesson={p.lesson} list={list()} set={set} /> : undefined} /></Match>
     </Switch>
@@ -47,7 +48,10 @@ function Hub() {
             <For each={data.latest!.decks.filter((d) => show() === "All" || (show() === "Flashcards" ? d.cards : d.questions))}>{(d) => (
               <div class="item" style={{ "min-height": "84px" }}><div class="thumb" style={{ width: "104px", height: "60px" }}><Cover cover={d.cover} /></div>
                 <button class="hit grow" style={{ border: 0 }} aria-label={`Open ${d.title}`} onClick={() => go({ at: "practice", deck: d.id, title: d.title, mode: "edit" })}><span class="grow"><strong class="cut">{d.title}</strong><span class="soft small cut">{[d.cards ? `${many(d.cards, "card")}${d.due ? `, ${d.due} due` : ""}` : "", d.questions ? (d.answered ? `${d.right} of ${d.questions} right` : many(d.questions, "question")) : ""].filter(Boolean).join(", ") || "Empty"}</span></span></button>
-                <Show when={d.cards && show() !== "Quizzes"}><button onClick={() => go({ at: "practice", deck: d.id, title: d.title, mode: "cards" })}>Cards</button></Show><Show when={d.questions && show() !== "Flashcards"}><button onClick={() => go({ at: "practice", deck: d.id, title: d.title, mode: "quiz" })}>Quiz</button></Show></div>)}
+                <Show when={d.cards && show() !== "Quizzes"}><button onClick={() => go({ at: "practice", deck: d.id, title: d.title, mode: "cards" })}>Cards</button></Show>
+                <Show when={d.hasUnits && show() !== "Flashcards"} fallback={<Show when={d.questions && show() !== "Flashcards"}><button onClick={() => go({ at: "practice", deck: d.id, title: d.title, mode: "quiz" })}>Quiz</button></Show>}>
+                  <button class="main" onClick={() => go({ at: "practice", deck: d.id, title: d.title, mode: "skills" })}>Skills</button>
+                </Show></div>)}
             </For>
             <Show when={show() !== "Flashcards"}><For each={data.latest!.lessons}>{(r) => (
               <div class="item" style={{ "min-height": "84px" }}><div class="thumb" style={{ width: "104px", height: "60px" }}><Cover cover={r.cover} /></div><div class="grow"><strong class="cut">{r.lesson}</strong><span class="soft small cut">{r.course}, {r.answered ? `${r.right} of ${r.questions} right` : many(r.questions, "question")}</span></div>
@@ -55,6 +59,77 @@ function Hub() {
             </For></Show>
           </section>
         </Show>
+      </Show>
+    </main>
+  );
+}
+
+/** One exercise at a time, always from whichever skill needs it most, until every skill in
+ * the topic is mastered. */
+function SkillsPractice(p: { deck: number; title: string }) {
+  const [overview, { refetch: refetchOverview }] = createResource(() => call<TopicOverview>("topic_overview", { learner: learner(), deck: p.deck }));
+  const [x, setX] = createSignal<NextExercise | null | undefined>(undefined);
+  const [pick, setPick] = createSignal<number | null>(null);
+  const [typed, setTyped] = createSignal("");
+  const [checked, setChecked] = createSignal(false);
+  const [moved, setMoved] = createSignal<SkillMoved | null>(null);
+  const r = () => ({ pick: pick(), typed: typed() });
+
+  const next = async () => {
+    setX(await call<NextExercise | null>("topic_next", { learner: learner(), deck: p.deck }));
+    setPick(null); setTyped(""); setChecked(false); setMoved(null);
+  };
+  onMount(next);
+
+  const submit = async () => {
+    const e = x();
+    if (!e) return;
+    if (!checked()) {
+      setChecked(true);
+      const m = await attempt<SkillMoved>("skill_answer", { learner: learner(), question: e.question.id, correct: good(e.question, r()) });
+      if (m) { setMoved(m); void refetchOverview(); }
+    } else {
+      void next();
+    }
+  };
+
+  const totals = () => {
+    const skills = overview.latest?.units.flatMap((u) => u.skills) ?? [];
+    return { done: skills.filter((s) => s.mastered).length, total: skills.length };
+  };
+
+  return (
+    <main class="screen">
+      <header class="row">
+        <h1 class="grow cut">{p.title}</h1>
+        <Show when={overview.latest && totals().total}><span class="soft">{totals().done} of {many(totals().total, "skill")} mastered</span><div class="row" style={{ width: "160px" }}><Bar value={(totals().done / totals().total) * 100} label="Skills mastered" /></div></Show>
+        <button class="ghost" onClick={() => go({ at: "practice" })}>Close</button>
+      </header>
+      <Show when={x() !== undefined} fallback={<p class="soft">Loading…</p>}>
+        <Show when={x()} keyed fallback={<Empty title="Every skill here is mastered" text="Nothing left to practise right now."><button class="main" onClick={() => go({ at: "practice" })}>Back to practice</button></Empty>}>{(e) => {
+          const q = e.question;
+          return (
+            <form class="col grow" style={{ gap: "18px" }} onSubmit={(ev) => { ev.preventDefault(); void submit(); }}>
+              <span class="soft small">{e.skill}</span>
+              <Show when={q.kind === "gap"} fallback={<h2 class="text ask big"><Rich text={q.prompt} /></h2>}>
+                <p class="text gapline"><Rich text={q.prompt.split("___")[0]} /><input class="gap" classList={{ ok: checked() && good(q, r()), no: checked() && !good(q, r()) }} aria-label="Missing word" autocomplete="off" autocapitalize="off" spellcheck={false} readOnly={checked()} value={typed()} onInput={(ev) => setTyped(ev.currentTarget.value)} ref={(el) => queueMicrotask(() => el.focus())} /><Rich text={q.prompt.split("___").slice(1).join("___")} /></p>
+              </Show>
+              <Show when={q.kind !== "gap"}><div class="answers"><For each={q.options}>{(o, i) => {
+                const ok = () => checked() && i() === q.answer, no = () => checked() && pick() === i() && !ok();
+                return <button type="button" class="ans" classList={{ ok: ok(), no: no() }} aria-pressed={pick() === i()} onClick={() => !checked() && setPick(i())}><span class="grow"><Rich text={o} /></span><strong>{ok() ? "Correct" : no() ? "Not this one" : ""}</strong></button>;
+              }}</For></div></Show>
+              <div aria-live="polite" class="grow" style={{ "min-height": "70px" }}>
+                <Show when={checked()}>
+                  <strong style={{ "font-size": "20px" }}>{good(q, r()) ? "That's right" : "Not quite"}</strong>
+                  <Show when={q.kind === "gap" && typed().trim() !== q.options[0]}><p>The answer is <strong><Answer text={q.options[0]} /></strong>.</p></Show>
+                  <p style={{ color: "#d0d0d6", "margin-top": "4px" }}><Rich text={q.why} /></p>
+                  <Show when={moved()?.stuck}><p class="soft">Two wrong in a row — worth another look at the explanation above before the next one.</p></Show>
+                </Show>
+              </div>
+              <div class="row" style={{ "margin-top": "auto" }}><span class="grow" /><button class="main" disabled={!checked() && !given(q, r())}>{checked() ? "Next" : "Check answer"}</button></div>
+            </form>
+          );
+        }}</Show>
       </Show>
     </main>
   );
@@ -105,7 +180,12 @@ export function Cards(p: { deck?: number; title: string }) {
 function NewDeck() {
   const [title, setTitle] = createSignal("");
   const make = async () => { const id = await attempt<number>("deck_save", { id: null, title: title(), cover: "art:shapes", doc: null, questions: [], cards: [] }); if (id !== undefined) go({ at: "practice", deck: id, title: title(), mode: "edit" }); };
-  return <main class="screen"><h1>Write my own</h1><form class="card col" style={{ gap: "16px", "max-width": "520px" }} onSubmit={(e) => { e.preventDefault(); void make(); }}><label class="f">What is it about?<input value={title()} placeholder="Biology, chapter 4" onInput={(e) => setTitle(e.currentTarget.value)} /></label><button class="main" disabled={!title().trim()}>Start writing</button></form></main>;
+  return (
+    <main class="screen">
+      <header class="row"><h1 class="grow">Write my own</h1><button class="ghost" onClick={() => go({ at: "practice" })}>Close</button></header>
+      <form class="card col" style={{ gap: "16px", "max-width": "520px" }} onSubmit={(e) => { e.preventDefault(); void make(); }}><label class="f">What is it about?<input value={title()} placeholder="Biology, chapter 4" onInput={(e) => setTitle(e.currentTarget.value)} /></label><button class="main" disabled={!title().trim()}>Start writing</button></form>
+    </main>
+  );
 }
 
 function DeckEdit(p: { deck: number; title: string }) {

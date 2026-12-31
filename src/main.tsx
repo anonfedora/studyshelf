@@ -14,6 +14,18 @@ import { Snap } from "./snap";
 import { Empty, Icon, type paths } from "./ui";
 import "./style.css";
 
+// Older WKWebView builds (pre-Safari 17.4) don't have Promise.withResolvers, which
+// pdfjs-dist calls as soon as a PDF is opened. Polyfill it so PDF upload doesn't
+// crash with "undefined is not a function" on those machines.
+if (!("withResolvers" in Promise)) {
+  (Promise as unknown as { withResolvers: <T>() => { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void } }).withResolvers = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+}
+
 const menu: [keyof typeof paths, string, Route["at"]][] = [
   ["library", "Library", "library"], ["search", "Search", "search"], ["add", "Add", "add"],
   ["notes", "Notes", "notes"], ["practice", "Practice", "practice"], ["progress", "Progress", "progress"], ["offline", "Offline", "offline"],

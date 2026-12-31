@@ -5,7 +5,7 @@ import { closeReader, readFile } from "./reader";
 import { FormulaPages } from "./formulas";
 import { PictureField } from "./picture";
 import { Picture, Preview, Rich } from "./rich";
-import { type Item, type Kind, type Wanted, LIMIT, kindName, makePrompt, readItems } from "./study";
+import { type Item, type Kind, type Unit, type Wanted, LIMIT, kindName, makePrompt, readItems, readTopic, topicPrompt } from "./study";
 import { Chips, Dialog, arts } from "./ui";
 
 type Source = { title: string; doc: number | null; pages: string[]; file?: string | null };
@@ -25,6 +25,7 @@ export function Make(p: { doc?: number; text?: string; title?: string; want?: "c
   const [step, setStep] = createSignal("");
   const [show, setShow] = createSignal<"All" | Kind>("All");
   const [edit, setEdit] = createSignal<number | null>(null);
+  const [topicMaker, setTopicMaker] = createSignal(false);
   let file!: HTMLInputElement, stop: AbortController | undefined;
   onCleanup(() => { stop?.abort(); closeReader(); });
   const openDoc = async (id: number) => { const d = await attempt<Doc>("doc_open", { learner: learner(), id }); if (d) load({ title: d.title, doc: id, pages: d.text.split("\f"), file: d.file }); };
@@ -39,7 +40,7 @@ export function Make(p: { doc?: number; text?: string; title?: string; want?: "c
       const id = await call<number>("doc_save", { learner: learner(), doc: { id: null, kind: "file", title: r.title, source: r.source, text: r.pages.join("\f"), summary: "", photos: [], lessonId: null, file: r.file } satisfies Doc });
       load({ title: r.title, doc: id, pages: r.pages, file: r.file });
       void refetch();
-    } catch (err) { if ((err as Error).name !== "AbortError") say(err instanceof Error ? err.message : String(err), true); }
+    } catch (err) { if ((err as Error).name !== "AbortError") { console.error(err); say(err instanceof Error ? err.message : String(err), true); } }
     setStep("");
     closeReader();
   };
@@ -71,7 +72,8 @@ export function Make(p: { doc?: number; text?: string; title?: string; want?: "c
   const bound = (v: string, i: 0 | 1) => { const r = [...range()] as [number, number]; r[i] = Math.max(1, Math.min(src()!.pages.length, Number(v) || 1)); if (r[0] > r[1]) r[1 - i] = r[i]; setRange(r); };
   return (
     <main class="screen" onDrop={(e) => { const f = e.dataTransfer?.files[0]; if (f && !step()) void upload(f); }}>
-      <header class="row"><h1 class="grow">Make flashcards and quizzes</h1><AiButton /></header>
+      <header class="row"><h1 class="grow">Make flashcards and quizzes</h1><button onClick={() => setTopicMaker(true)}>Make a topic of skills</button><AiButton /><button class="ghost" onClick={() => go({ at: "practice" })}>Close</button></header>
+      <Show when={topicMaker()}><TopicMaker close={() => setTopicMaker(false)} /></Show>
       <input ref={file} type="file" hidden accept=".pdf,.docx,.txt,.md,.markdown" onChange={(e) => { const f = e.currentTarget.files?.[0]; e.currentTarget.value = ""; if (f) void upload(f); }} />
       <div class="two" style={{ gap: "24px" }}>
         <section class="card col" style={{ flex: "1 1 380px", gap: "14px" }} aria-label="What to make">
@@ -123,5 +125,89 @@ function EditItem(p: { item: Item; doc: number | null; close: () => void; save: 
         <button class="main" disabled={!ok()}>Save</button>
       </form>
     </Dialog>
+  );
+}
+
+function TopicMaker(p: { close: () => void }) {
+  const [docs] = createResource(() => call<{ docs: DocRow[] }>("notebook", { learner: learner() }));
+  const [mode, setMode] = createSignal<"Type a topic" | "From a note">("Type a topic");
+  const [doc, setDoc] = createSignal<number | null>(null);
+  const [docPages, setDocPages] = createSignal<{ n: number; text: string }[]>([]);
+  const [topic, setTopic] = createSignal("");
+  const [level, setLevel] = createSignal<"Easy" | "Medium" | "Hard">("Medium");
+  const [result, setResult] = createSignal<{ topic: string; units: Unit[]; grounded: boolean } | null>(null);
+  const grounded = () => mode() === "From a note";
+  const ready = () => (grounded() ? docPages().length > 0 : !!topic().trim());
+  const pickDoc = async (id: number) => {
+    setDoc(id); setDocPages([]);
+    const d = await attempt<Doc>("doc_open", { learner: learner(), id });
+    if (!d) return;
+    // Whole pages, kept in order up to the limit, so nothing is cut off mid-page and the
+    // AI still sees pages from later on, not only the very start of a long document.
+    const pages = d.text.split("\f").map((text, i) => ({ n: i + 1, text })).filter((pg) => pg.text.trim());
+    const kept: { n: number; text: string }[] = [];
+    let used = 0;
+    for (const pg of pages) {
+      if (used + pg.text.length > LIMIT && kept.length) break;
+      kept.push(pg); used += pg.text.length;
+    }
+    setDocPages(kept);
+  };
+  // Ask calls this synchronously, so the note's pages have to already be loaded by the time it's pressed.
+  const prompt = () => (grounded() ? topicPrompt(docPages(), true, level()) : topicPrompt(topic(), false, level()));
+  const done = (reply: string) => {
+    const t = readTopic(reply);
+    setResult({ topic: t.title, units: t.units, grounded: grounded() });
+  };
+  return (
+    <Dialog title="Make a topic of skills" close={p.close} wide>
+      <Show when={!result()} fallback={<TopicReview {...result()!} close={p.close} />}>
+        <div class="col" style={{ gap: "14px" }}>
+          <p class="soft small">Breaks what you give it into units and skills, with its own practice for each one that keeps going until you've got it.</p>
+          <div class="row" style={{ gap: "8px" }}><Chips items={["Type a topic", "From a note"] as const} value={mode()} pick={setMode} /></div>
+          <Show when={mode() === "Type a topic"} fallback={
+            <label class="f">Note or PDF<select value={doc() ?? ""} onChange={(e) => { const id = Number(e.currentTarget.value); if (id) void pickDoc(id); else { setDoc(null); setDocPages([]); } }}><option value="">Choose one</option><For each={docs()?.docs}>{(d) => <option value={d.id}>{d.title}</option>}</For></select></label>
+          }>
+            <label class="f">What do you want to learn?<input value={topic()} placeholder="Quadratic equations" onInput={(e) => setTopic(e.currentTarget.value)} /></label>
+            <p class="soft small">Written from the AI's own knowledge, since there's no material of yours to check it against. Look it over carefully before saving.</p>
+          </Show>
+          <div class="row wrap" style={{ gap: "6px" }}><span class="grow">Level</span><Chips items={["Easy", "Medium", "Hard"] as const} value={level()} pick={setLevel} /></div>
+          <Ask label="Break it into skills" disabled={!ready()} prompt={prompt} done={done} />
+        </div>
+      </Show>
+    </Dialog>
+  );
+}
+
+function TopicReview(p: { topic: string; units: Unit[]; grounded: boolean; close: () => void }) {
+  const [title, setTitle] = createSignal(p.topic);
+  const [units, setUnits] = createSignal(p.units);
+  const removeSkill = (ui: number, si: number) => setUnits(units().map((u, i) => (i === ui ? { ...u, skills: u.skills.filter((_, j) => j !== si) } : u)).filter((u) => u.skills.length));
+  const removeUnit = (ui: number) => setUnits(units().filter((_, i) => i !== ui));
+  const totalSkills = () => units().reduce((a, u) => a + u.skills.length, 0);
+  const create = async () => {
+    const id = await attempt<number>("topic_save", { title: title(), cover: `art:${arts[title().length % arts.length]}`, doc: null, units: units() });
+    if (id === undefined) return;
+    say(`${title()} is ready to practise.`);
+    p.close();
+    go({ at: "practice" });
+  };
+  return (
+    <div class="col" style={{ gap: "14px" }}>
+      <label class="f">Name<input value={title()} onInput={(e) => setTitle(e.currentTarget.value)} /></label>
+      <Show when={!p.grounded}><p class="soft small">Not checked against your own material — made from the AI's general knowledge.</p></Show>
+      <p class="soft">{many(units().length, "unit")}, {many(totalSkills(), "skill")}. Here's the outline — remove anything that doesn't belong before saving.</p>
+      <div class="col" style={{ gap: "10px", "max-height": "360px", "overflow-y": "auto" }}>
+        <For each={units()}>{(u, ui) => (
+          <div class="card">
+            <div class="row"><strong class="grow">{u.title}</strong><button class="link" onClick={() => removeUnit(ui())}>Remove unit</button></div>
+            <For each={u.skills}>{(sk, si) => (
+              <div class="row" style={{ padding: "4px 0" }}><span class="grow">{sk.title} <span class="soft small">({many(sk.items.length, "exercise")})</span></span><button class="link" aria-label={`Remove ${sk.title}`} onClick={() => removeSkill(ui(), si())}>Remove</button></div>
+            )}</For>
+          </div>
+        )}</For>
+      </div>
+      <div class="row"><span class="grow" /><button onClick={p.close}>Discard</button><button class="main" disabled={!title().trim() || !totalSkills()} onClick={create}>Create</button></div>
+    </div>
   );
 }
